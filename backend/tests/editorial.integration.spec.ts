@@ -1,5 +1,6 @@
 import "reflect-metadata";
 import request from "supertest";
+import { DateTime } from "luxon";
 import { BadRequestException, type INestApplication } from "@nestjs/common";
 import { createApp } from "../src/bootstrap";
 import { PrismaService } from "../src/infrastructure/prisma.service";
@@ -12,6 +13,7 @@ import { CloudPublishingService } from "../src/application/cloud-publishing.serv
 import { GoogleReconnectRequiredException } from "../src/infrastructure/blogger.service";
 import { hashPassword } from "../src/domain/security";
 import {
+  editorialSlots,
   EDITORIAL_ENABLE,
   EDITORIAL_PUBLISH,
   PHOTO_CONFIRMATION,
@@ -1213,4 +1215,142 @@ test("changed owner policy never resumes a previously approved auth-waiting arti
     (await db.editorialRun.findUniqueOrThrow({ where: { id: run.id } })).state,
   ).toBe("WAITING_AUTH");
   expect(cloud.schedule).toHaveBeenCalledTimes(1);
+});
+
+test("two daily image-led slots prepare ahead of time and use distinct unused library images", async () => {
+  await db.article.deleteMany();
+  const photos = [await pool(1), await pool(2)];
+  const now = DateTime.now().setZone("Asia/Colombo");
+  const times = [
+    now.plus({ hours: 2 }).toFormat("HH:mm"),
+    now.plus({ hours: 4 }).toFormat("HH:mm"),
+  ].sort();
+  await service.save({
+    enabled: true,
+    autoPublish: true,
+    autoPlan: true,
+    times,
+    revision: 0,
+    confirmation: EDITORIAL_PUBLISH,
+  });
+  const queued = await service.queue(false);
+  expect(queued.queued).toBe(true);
+  if ("run" in queued)
+    expect(queued.run!.slotAt.getTime()).toBeGreaterThan(
+      Date.now() + 30 * 60000,
+    );
+  await service.tick();
+  await service.queue(false);
+  await service.tick();
+  const runs = await db.editorialRun.findMany({
+    include: { article: { include: { media: true } } },
+  });
+  expect(runs).toHaveLength(2);
+  expect(runs.every((r) => r.state === "SCHEDULED")).toBe(true);
+  expect(
+    runs.every((r) =>
+      r.article?.intent.startsWith("Illustrative image subject"),
+    ),
+  ).toBe(true);
+  expect(new Set(runs.map((r) => r.article!.media[0].mediaId))).toEqual(
+    new Set(photos.map((p) => p.id)),
+  );
+  expect(generated).toBe(2);
+  expect((await service.queue(false)).queued).toBe(false);
+});
+test("a duplicate generated topic keeps its image and receives a bounded automatic scope correction", async () => {
+  await pool();
+  await db.article.create({
+    data: {
+      title: "Find the files touched by a single commit",
+      slug: "existing-duplicate-fixture",
+      niche: "Git",
+    },
+  });
+  await service.save({
+    enabled: true,
+    autoPublish: true,
+    autoPlan: true,
+    times: ["09:00", "17:00"],
+    revision: 0,
+    confirmation: EDITORIAL_PUBLISH,
+  });
+  await service.queue();
+  await service.tick();
+  let run = await db.editorialRun.findFirstOrThrow();
+  expect(run.state).toBe("WAITING_AI");
+  expect(run.stage).toBe("TEXT_REPAIR");
+  expect(await db.articleMedia.count()).toBe(1);
+  expect(generated).toBe(1);
+  await db.editorialRun.update({
+    where: { id: run.id },
+    data: { finishedAt: new Date(Date.now() - 6 * 60000) },
+  });
+  await service.tick();
+  run = await db.editorialRun.findUniqueOrThrow({ where: { id: run.id } });
+  expect(run.state).toBe("SCHEDULED");
+  expect(generated).toBe(2);
+  expect(jest.mocked(app.get(AiService).generate).mock.calls[1][2]).toContain(
+    "overlaps",
+  );
+  expect(await db.articleMedia.count()).toBe(1);
+});
+test("an owner-approved saved review automatically uses a free second daily slot without regenerating", async () => {
+  await pool();
+  const times = ["20:00", "22:00"];
+  await service.save({
+    enabled: true,
+    autoPublish: true,
+    autoPlan: false,
+    times,
+    revision: 0,
+    confirmation: EDITORIAL_PUBLISH,
+  });
+  uncertain = true;
+  await service.queue();
+  await service.tick();
+  const run = await db.editorialRun.findFirstOrThrow();
+  expect(run.state).toBe("NEEDS_REVIEW");
+  await app
+    .get(ArticlesService)
+    .transition(
+      run.articleId!,
+      "APPROVED",
+      "Owner checked the supported scope and illustrative example.",
+    );
+  const slots = editorialSlots(times, new Date(), true);
+  const other = await db.article.create({
+    data: {
+      title: "Previously accepted publication",
+      slug: "prior-publication-slot",
+      niche: "Git",
+    },
+  });
+  await db.publishJob.create({
+    data: {
+      articleId: other.id,
+      key: "prior-publication-slot",
+      state: "REMOTE_SCHEDULED",
+      target: "blogger",
+      mode: "live",
+      scheduledAt: slots[0].at,
+    },
+  });
+  await db.editorialRun.update({
+    where: { id: run.id },
+    data: { slotAt: new Date(Date.now() - 86400000) },
+  });
+  const before = generated;
+  await service.tick();
+  const saved = await db.editorialRun.findUniqueOrThrow({
+    where: { id: run.id },
+  });
+  expect(saved.state).toBe("SCHEDULED");
+  expect(saved.slotAt.toISOString()).toBe(slots[1].at.toISOString());
+  expect(generated).toBe(before);
+  expect(app.get(CloudPublishingService).schedule).toHaveBeenCalledTimes(1);
+  const a = await db.article.findUniqueOrThrow({
+    where: { id: run.articleId! },
+  });
+  expect((a.generation as any).editorialApproval.kind).toBe("HUMAN_REVIEW");
 });
