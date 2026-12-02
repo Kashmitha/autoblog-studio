@@ -505,10 +505,7 @@ export class EditorialService {
     if (!c.settings.enabled)
       throw new BadRequestException("Enable the editorial workflow first.");
     if (c.blockers.length) throw new BadRequestException(c.blockers.join(" "));
-    const ahead =
-      c.settings.autoPublish &&
-      c.settings.autoPlan &&
-      c.settings.times.length === 1;
+    const ahead = c.settings.autoPublish && c.settings.autoPlan;
     if (
       ahead &&
       !manual &&
@@ -771,7 +768,6 @@ export class EditorialService {
     if (
       !policy.autoPublish ||
       !policy.autoPlan ||
-      policy.times.length !== 1 ||
       run.slotAt.getTime() <= Date.now() + 10 * 60000
     )
       return false;
@@ -839,8 +835,15 @@ export class EditorialService {
           data: {
             state: "QUEUED",
             finishedAt: null,
-            message:
-              "Automatic preparation recovery queued under the unchanged owner policy.",
+            message: run.message
+              .replace(
+                "Automatic source-backed correction is waiting for allowance and backoff:",
+                "Automatic source-backed correction queued:",
+              )
+              .replace(
+                "Waiting automatically:",
+                "Preparation recovery queued:",
+              ),
           },
         });
         if (changed.count)
@@ -923,6 +926,130 @@ export class EditorialService {
       }
     });
   }
+  private async availableSlot(
+    run: { id: string; slotAt: Date },
+    times: string[],
+    dailyLimit: number,
+    tx: Prisma.TransactionClient = this.db,
+  ) {
+    const today = DateTime.now().setZone("Asia/Colombo").startOf("day");
+    const [runs, jobs] = await Promise.all([
+      tx.editorialRun.findMany({
+        where: {
+          id: { not: run.id },
+          OR: [
+            { slotAt: { gte: today.toJSDate() } },
+            { slotKey: { gte: today.toISODate()! } },
+          ],
+        },
+        select: { id: true, articleId: true, slotAt: true, slotKey: true },
+      }),
+      tx.publishJob.findMany({
+        where: {
+          state: { notIn: ["FAILED", "CANCELED"] },
+          scheduledAt: { gte: today.toJSDate() },
+        },
+        select: { articleId: true, scheduledAt: true },
+      }),
+    ]);
+    const localNow = DateTime.now().setZone("Asia/Colombo");
+    const slots = Array.from({ length: 14 }, (_, offset) =>
+      editorialSlots(times, localNow.plus({ days: offset }).toJSDate(), true),
+    ).flat();
+    const preferred = slots.find(
+      (slot) => slot.at.getTime() === run.slotAt.getTime(),
+    );
+    const day = (date: Date) =>
+      DateTime.fromJSDate(date).setZone("Asia/Colombo").toISODate();
+    return [...(preferred ? [preferred] : []), ...slots].find((slot) => {
+      if (
+        slot.at.getTime() < Date.now() + 10 * 60000 ||
+        runs.some(
+          (r) =>
+            r.slotKey === slot.key || r.slotAt.getTime() === slot.at.getTime(),
+        ) ||
+        jobs.some((j) => j.scheduledAt.getTime() === slot.at.getTime())
+      )
+        return false;
+      const reserved = new Set([
+        ...runs
+          .filter((r) => day(r.slotAt) === day(slot.at))
+          .map((r) => r.articleId || r.id),
+        ...jobs
+          .filter((j) => day(j.scheduledAt) === day(slot.at))
+          .map((j) => j.articleId),
+      ]);
+      return reserved.size < Math.min(times.length, dailyLimit);
+    });
+  }
+  /** A real approval of the current version should hand off automatically, not require a second scheduling click. */
+  private async recoverApprovedReviews() {
+    const c = await this.context();
+    if (!c.settings.autoPublish) return;
+    await this.db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(8172260)`;
+      const runs = await tx.editorialRun.findMany({
+        where: {
+          state: "NEEDS_REVIEW",
+          policyRevision: c.settings.revision,
+          blogId: c.settings.blogId,
+          article: {
+            status: "APPROVED",
+            publishingTarget: "local",
+            remotePostId: null,
+            draftAttemptedAt: null,
+          },
+        },
+        include: { article: { include: { media: true, jobs: true } } },
+        take: 2,
+        orderBy: { slotAt: "asc" },
+      });
+      for (const run of runs) {
+        const a = run.article;
+        const approval = (
+          a?.generation as {
+            editorialApproval?: { kind?: string; version?: number };
+          } | null
+        )?.editorialApproval;
+        if (
+          !a ||
+          !a.approvedAt ||
+          a.jobs.length ||
+          a.media.length !== 1 ||
+          approval?.kind !== "HUMAN_REVIEW" ||
+          approval.version !== a.version
+        )
+          continue;
+        const slot = await this.availableSlot(
+          run,
+          c.settings.times,
+          c.automation?.dailyLimit || 1,
+          tx,
+        );
+        if (!slot) continue;
+        await tx.editorialRun.update({
+          where: { id: run.id },
+          data: {
+            state: "QUEUED",
+            stage: "BLOGGER",
+            articleVersion: a.version,
+            slotKey: slot.key,
+            slotAt: slot.at,
+            finishedAt: null,
+            message:
+              "Current owner approval accepted. Scheduling the saved article and image automatically; no regeneration.",
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            action: "EDITORIAL_APPROVED_HANDOFF_RESUMED",
+            entityId: run.id,
+            message: `Owner-approved version ${a.version}; future slot ${slot.at.toISOString()}. Existing photo and approval retained.`,
+          },
+        });
+      }
+    });
+  }
   /** Only pre-write auth failures can resume an approved article automatically. */
   private async recoverGoogleHandoffs() {
     const c = await this.context();
@@ -948,47 +1075,18 @@ export class EditorialService {
         article.jobs.length
       )
         continue;
-      // Never backdate a missed slot or publish a catch-up burst. Reserve the next
-      // unoccupied normal policy slot, including reservations in other runs.
-      let slotAt = run.slotAt;
-      if (slotAt.getTime() < Date.now() + 10 * 60000) {
-        const slots = Array.from({ length: 14 }, (_, offset) =>
-          editorialSlots(
-            c.settings.times,
-            DateTime.now()
-              .setZone("Asia/Colombo")
-              .plus({ days: offset })
-              .toJSDate(),
-            true,
-          ),
-        ).flat();
-        const occupied = await this.db.editorialRun.findMany({
-          where: { id: { not: run.id }, slotAt: { gte: new Date() } },
-          select: { slotAt: true },
-        });
-        const jobs = await this.db.publishJob.findMany({
-          where: {
-            state: { notIn: ["FAILED", "CANCELED"] },
-            scheduledAt: { gte: new Date() },
-          },
-          select: { scheduledAt: true },
-        });
-        const day = (date: Date) =>
-          DateTime.fromJSDate(date).setZone("Asia/Colombo").toISODate();
-        const next = slots.find(
-          (slot) =>
-            slot.at.getTime() > Date.now() + 10 * 60000 &&
-            !occupied.some((row) => day(row.slotAt) === day(slot.at)) &&
-            !jobs.some((row) => day(row.scheduledAt) === day(slot.at)),
-        );
-        if (!next) continue;
-        slotAt = next.at;
-      }
+      const slot = await this.availableSlot(
+        run,
+        c.settings.times,
+        c.automation?.dailyLimit || 1,
+      );
+      if (!slot) continue;
       await this.db.editorialRun.updateMany({
         where: { id: run.id, state: "WAITING_AUTH" },
         data: {
           state: "QUEUED",
-          slotAt,
+          slotAt: slot.at,
+          slotKey: slot.key,
           finishedAt: null,
           message:
             "Google reconnected. Resuming saved approval and photo without another AI draft.",
@@ -1034,6 +1132,7 @@ export class EditorialService {
         }
         if (this.googleBlocked) return;
         await this.recoverGoogleHandoffs();
+        await this.recoverApprovedReviews();
       }
       await this.recoverPhotos();
       await this.recoverPreparation();
@@ -1096,8 +1195,7 @@ export class EditorialService {
               state: "SCHEDULED",
               stage: "DONE",
               finishedAt: new Date(),
-              message:
-                "Blogger accepted the saved article and photo after Google reconnection.",
+              message: "Blogger accepted the saved approved article and photo.",
             },
           });
           return;
@@ -1123,7 +1221,7 @@ export class EditorialService {
           orderBy: { updatedAt: "desc" },
           take: 30,
         });
-        const imageLed = policy.autoPlan && policy.times.length === 1;
+        const imageLed = policy.autoPlan;
         const imagePlans = imageLed
           ? referenceBriefs
               .map((pack) => {
@@ -1276,7 +1374,7 @@ export class EditorialService {
             { task: "draft", articleId: a.id, niche: a.niche },
             a.version,
             textRepairUsed
-              ? `Correct the saved draft against the fetched references. It currently has ${sanitizeHtml(a.html, { allowedTags: [], allowedAttributes: {} }).split(/\s+/).filter(Boolean).length} words; at least ${AUTOMATIC_MIN_WORDS} are required. Produce 650-850 useful words excluding code, with concrete prerequisites, step explanations, result verification and documented caveats. Remove unsupported performance/speed guarantees, invented output and unsupported version claims rather than paraphrasing them. A tutorial not covering an advanced feature is scope, not an unresolved factual assertion. Client-dependent presentation is a caveat if no exact output is asserted. Put these in the article; uncertainties must identify only unsupported claims STILL ASSERTED in the final HTML. Remove such claims when possible; otherwise retain them. Return [] only when none remain. Do not merely clear prior uncertainties. Return the complete replacement JSON and full HTML.`
+              ? `Repair reason: ${run.message.slice(0, 350)} Correct the saved draft against the fetched references. It currently has ${sanitizeHtml(a.html, { allowedTags: [], allowedAttributes: {} }).split(/\s+/).filter(Boolean).length} words; at least ${AUTOMATIC_MIN_WORDS} are required. Produce 650-850 useful words excluding code, with concrete prerequisites, step explanations, result verification and documented caveats. Remove unsupported performance/speed guarantees, invented output and unsupported version claims rather than paraphrasing them. A tutorial not covering an advanced feature is scope, not an unresolved factual assertion. Client-dependent presentation is a caveat if no exact output is asserted. Put these in the article; uncertainties must identify only unsupported claims STILL ASSERTED in the final HTML. Remove such claims when possible; otherwise retain them. Return [] only when none remain. Do not merely clear prior uncertainties. Return the complete replacement JSON and full HTML.`
               : undefined,
           );
         } catch (error) {
@@ -1308,28 +1406,6 @@ export class EditorialService {
         // Save completed preparation before an optional correction can fail.
         // The pinned library image is already selected for this source-backed
         // brief; attaching it is not approval or permission to publish.
-        const existingTitles = (
-          await this.db.article.findMany({
-            where: { id: { not: a.id } },
-            select: { title: true },
-          })
-        ).map((row) => row.title);
-        if (!acceptableTitle(generated.data.title, existingTitles))
-          throw new BadRequestException(
-            "Generated title is invalid or overlaps an existing topic. Review this draft.",
-          );
-        await this.articles.update(a.id, {
-          title: (generated.data.title as string).trim(),
-          niche: a.niche,
-          intent: a.intent,
-          excerpt: a.excerpt,
-          html: safeHtml(a.html, false),
-          labels: a.labels,
-          aiAssisted: true,
-          disclosure: false,
-          version: a.version,
-        });
-        a = await this.articles.get(a.id);
         const pinnedImage = Array.isArray(run.candidates)
           ? run.candidates.find(
               (candidate) =>
@@ -1354,6 +1430,37 @@ export class EditorialService {
           );
           a = await this.articles.get(a.id);
         }
+        const existingTitles = (
+          await this.db.article.findMany({
+            where: { id: { not: a.id } },
+            select: { title: true },
+          })
+        ).map((row) => row.title);
+        if (!acceptableTitle(generated.data.title, existingTitles)) {
+          if (
+            await this.deferCorrection(
+              run,
+              a.version,
+              `The generated title "${String(generated.data.title).slice(0, 180)}" is invalid or overlaps an existing topic. Choose a genuinely different, narrower reader problem supported by these references. Rewrite the article around that new scope, not just its title. Avoid all supplied existing topics.`,
+            )
+          )
+            return;
+          throw new BadRequestException(
+            "Generated title is invalid or overlaps an existing topic. The bounded automatic correction allowance is exhausted.",
+          );
+        }
+        await this.articles.update(a.id, {
+          title: (generated.data.title as string).trim(),
+          niche: a.niche,
+          intent: a.intent,
+          excerpt: a.excerpt,
+          html: safeHtml(a.html, false),
+          labels: a.labels,
+          aiAssisted: true,
+          disclosure: false,
+          version: a.version,
+        });
+        a = await this.articles.get(a.id);
         await this.db.editorialRun.update({
           where: { id: run.id },
           data: { articleVersion: a.version },
@@ -1395,10 +1502,19 @@ export class EditorialService {
             select: { title: true },
           })
         ).map((row) => row.title);
-        if (!acceptableTitle(generated.data.title, titles))
+        if (!acceptableTitle(generated.data.title, titles)) {
+          if (
+            await this.deferCorrection(
+              run,
+              a.version,
+              `The generated title "${String(generated.data.title).slice(0, 180)}" is invalid or overlaps an existing topic. Choose a genuinely different, narrower reader problem supported by these references. Rewrite the article around that new scope, not just its title. Avoid all supplied existing topics.`,
+            )
+          )
+            return;
           throw new BadRequestException(
-            "Generated title is invalid or overlaps an existing topic. Review this draft.",
+            "Generated title is invalid or overlaps an existing topic. The bounded automatic correction allowance is exhausted.",
           );
+        }
         await this.articles.update(a.id, {
           title: (generated.data.title as string).trim(),
           niche: a.niche,
@@ -1726,7 +1842,7 @@ export class EditorialService {
             : current?.stage === "BLOGGER"
               ? "Inspect Blogger and saved remote intent before any retry. This request will not be replayed automatically."
               : waitingSource || waitingAi
-                ? `Waiting automatically: ${detail} The saved stage will resume with backoff while its slot is future and the original policy remains active.`
+                ? `${current?.stage === "TEXT_REPAIR" ? current.message.slice(0, 650) + " " : ""}Waiting automatically: ${detail} The saved stage will resume with backoff while its slot is future and the original policy remains active.`
                 : `Preparation stopped: ${detail} No automatic regeneration or publication retry.`,
         },
       });
