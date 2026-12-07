@@ -173,21 +173,37 @@ export class PublishingService implements OnModuleDestroy {
   async reconcile() {
     const jobs = await this.db.publishJob.findMany({
       where: { target: "local", state: { in: ["PENDING", "RUNNING"] } },
+      include: {
+        article: { select: { draftAttemptedAt: true, remotePostId: true } },
+      },
       take: 500,
       orderBy: { scheduledAt: "asc" },
     });
     for (const j of jobs) {
       const queued = await this.queue.getJob(j.id);
       if (!queued) await this.enqueue(j.id, j.scheduledAt);
-      else if ((await queued.getState()) === "failed")
-        await this.recordFailure(
-          j.id,
-          new Error(
-            queued.failedReason ||
-              "Queue exhausted its retries; owner review required.",
-          ),
-          true,
-        );
+      else if ((await queued.getState()) === "failed") {
+        // A failed BullMQ record is not necessarily a permanent publication
+        // failure: it may have exhausted retries during a transient dependency
+        // outage. Local publication is idempotent after the durable job ID and
+        // article state are checked in process(), so put it back in the queue.
+        // Uncertain Blogger writes are handled by the separate cloud workflow.
+        if (
+          j.mode === "live" &&
+          j.article.draftAttemptedAt &&
+          !j.article.remotePostId
+        ) {
+          await this.recordFailure(
+            j.id,
+            new Error(
+              "A Blogger write may have completed before the worker stopped. Reconcile the remote post before retrying.",
+            ),
+            true,
+          );
+        } else {
+          await queued.retry();
+        }
+      }
     }
     const cutoff = new Date(Date.now() - 3 * 60000);
     await this.db.workerHeartbeat.deleteMany({
