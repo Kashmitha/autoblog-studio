@@ -175,9 +175,6 @@ export class EditorialService {
       },
       _count: { _all: true },
     });
-    const eligiblePhotos = c.photos.filter(
-      (photo) => photoPolicy(photo) && !photo.articles.length,
-    );
     const publishingBlockers = [...c.blockers];
     const auth = await this.db.auditLog.findFirst({
       where: {
@@ -196,10 +193,6 @@ export class EditorialService {
     )
       publishingBlockers.push(
         "Complete the selected blog's live publishing checkpoint.",
-      );
-    if (!eligiblePhotos.length && !commonsAutoEnabled())
-      publishingBlockers.push(
-        "Review real photographs and license rights, then add keywords to the automatic photo pool. Unsplash search/import remain manual; enroll the curated library to use saved assets.",
       );
     if ((c.automation?.dailyLimit || 0) < c.settings.times.length)
       publishingBlockers.push(
@@ -926,6 +919,36 @@ export class EditorialService {
       }
     });
   }
+  /** Resume old preflight holds created before photo availability became optional. */
+  private async recoverPhotoPreflight() {
+    const c = await this.context();
+    if (!c.settings.enabled || !c.settings.autoPublish || !c.settings.autoPlan)
+      return;
+    const runs = await this.db.editorialRun.findMany({
+      where: {
+        state: "NEEDS_REVIEW",
+        stage: "QUEUED",
+        articleId: null,
+        policyRevision: c.settings.revision,
+        blogId: c.settings.blogId,
+        slotAt: { gt: new Date(Date.now() + 10 * 60000) },
+        message: { contains: "No unused library photograph matches" },
+      },
+      take: 10,
+      orderBy: { slotAt: "asc" },
+    });
+    for (const run of runs) {
+      await this.db.editorialRun.updateMany({
+        where: { id: run.id, state: "NEEDS_REVIEW", stage: "QUEUED" },
+        data: {
+          state: "QUEUED",
+          finishedAt: null,
+          message:
+            "Resumed safely: this run stopped before creating an article because no unused library photo matched. Photos are optional; source-backed preparation will continue under the active owner policy.",
+        },
+      });
+    }
+  }
   private async availableSlot(
     run: { id: string; slotAt: Date },
     times: string[],
@@ -1134,6 +1157,7 @@ export class EditorialService {
         await this.recoverGoogleHandoffs();
         await this.recoverApprovedReviews();
       }
+      await this.recoverPhotoPreflight();
       await this.recoverPhotos();
       await this.recoverPreparation();
       if (
@@ -1268,10 +1292,6 @@ export class EditorialService {
               "Matching source-backed topics are temporarily unavailable. Waiting before another source check; no text request was sent.",
             );
         }
-        if (imageLed && !imagePlan?.photo)
-          throw new BadRequestException(
-            "No unused library photograph matches the supported source-backed topics. Refill the reviewed library before the next daily slot.",
-          );
         if (imagePlan?.photo) {
           run.candidates = [
             {
@@ -1580,45 +1600,10 @@ export class EditorialService {
       } catch {
         /* Preserve the generated draft if image discovery is unavailable. */
       }
-      if (!photo) {
-        let candidates: Prisma.InputJsonValue = [];
-        try {
-          candidates = (
-            await this.media.search(
-              (terms || a.title).slice(0, 120),
-              "wikimedia",
-            )
-          ).slice(0, 5) as unknown as Prisma.InputJsonValue;
-        } catch {
-          /* Discovery failure is not permission to use an unrelated or synthetic image. */
-        }
-        await this.db.editorialRun.update({
-          where: { id: run.id },
-          data: {
-            state: "BLOCKED_MEDIA",
-            stage: "PHOTO",
-            articleVersion: a.version,
-            candidates:
-              Array.isArray(run.candidates) &&
-              run.candidates.some(
-                (v) =>
-                  v &&
-                  typeof v === "object" &&
-                  !Array.isArray(v) &&
-                  typeof v.mediaId === "string",
-              )
-                ? (run.candidates as Prisma.InputJsonValue)
-                : candidates,
-            finishedAt: new Date(),
-            message:
-              "No relevant photo passed the available pool or automatic Commons checks. Review Commons candidates in Media library, confirm real-photo rights and add pool keywords, then resume this photo stage without regenerating text. With automatic publishing enabled, Studio also retries this saved photo stage up to three times, two minutes apart, while the slot is more than ten minutes away.",
-          },
-        });
-        return;
-      }
-      await this.active(run);
-      if (!a.media.length)
+      if (photo && !a.media.length) {
+        await this.active(run);
         await this.articles.attachAutomaticPhoto(a.id, photo.id, a.version);
+      }
       a = await this.articles.get(a.id);
       await this.db.editorialRun.update({
         where: { id: run.id },
@@ -1773,7 +1758,7 @@ export class EditorialService {
         run.slotAt.toISOString(),
         {
           expectedBlogId: run.blogId,
-          expectedPhotoId: photo.id,
+          ...(photo ? { expectedPhotoId: photo.id } : {}),
           automatic: true,
         },
       );

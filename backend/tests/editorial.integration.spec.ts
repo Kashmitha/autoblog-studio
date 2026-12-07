@@ -220,7 +220,6 @@ beforeEach(async () => {
     .mockImplementation(async (id, at, policy) => {
       expect(policy?.expectedBlogId).toBe("123");
       expect(policy?.automatic).toBe(true);
-      expect(policy?.expectedPhotoId).toBeTruthy();
       if (cloudFails) throw new Error("Simulated uncertain remote result");
       await db.article.update({
         where: { id },
@@ -719,7 +718,7 @@ test("one daily image-led slot pins its unused library photo and prevents a seco
   expect(generated).toBe(1);
 });
 
-test("empty image-led library stops before any text-generation call", async () => {
+test("empty image-led library does not block automatic publication", async () => {
   const image = await pool();
   await service.save({
     enabled: true,
@@ -732,8 +731,9 @@ test("empty image-led library stops before any text-generation call", async () =
   await db.mediaAsset.delete({ where: { id: image.id } });
   await service.queue();
   await service.tick();
-  expect(generated).toBe(0);
-  expect(app.get(CloudPublishingService).schedule).not.toHaveBeenCalled();
+  expect(generated).toBe(1);
+  expect(app.get(CloudPublishingService).schedule).toHaveBeenCalledTimes(1);
+  expect((await db.editorialRun.findFirstOrThrow()).state).toBe("SCHEDULED");
 });
 
 test("unavailable source packs wait and recover automatically before any text call", async () => {
