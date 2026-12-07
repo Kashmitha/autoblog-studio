@@ -109,11 +109,27 @@ export function choosePhoto(
   terms: string,
   now = new Date(),
 ): PhotoCandidate | null {
-  const tokens = new Set(
-    normalizeTopic(terms)
-      .split(" ")
-      .filter((word) => word.length > 2),
-  );
+  const aliases = [
+    ["ai", "artificial", "intelligence"],
+    ["laptop", "laptops"],
+    ["computer", "computers"],
+    ["robot", "robots"],
+    ["box", "boxes"],
+    ["square", "squares"],
+    ["server", "servers"],
+  ];
+  const tokensFor = (value: string) => {
+    const tokens = new Set(
+      normalizeTopic(value)
+        .split(" ")
+        .filter((word) => word.length > 2 || word === "ai"),
+    );
+    for (const group of aliases)
+      if (group.some((word) => tokens.has(word)))
+        group.forEach((word) => tokens.add(word));
+    return tokens;
+  };
+  const tokens = tokensFor(terms);
   return (
     photos
       .filter((photo) => photoPolicy(photo, now))
@@ -123,9 +139,7 @@ export function choosePhoto(
         const score = tags.reduce(
           (sum, tag) =>
             sum +
-            normalizeTopic(tag)
-              .split(" ")
-              .filter((token) => token.length > 2 && tokens.has(token)).length,
+            [...tokensFor(tag)].filter((token) => tokens.has(token)).length,
           0,
         );
         return { photo, score };

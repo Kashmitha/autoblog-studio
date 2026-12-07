@@ -128,6 +128,21 @@ test("photo selection uses relevant pool keywords and does not silently attach u
   );
   expect(choosePhoto([photo], "Ocean wildlife conservation", now)).toBeNull();
 });
+test("photo selection recognizes AI and artificial-intelligence keywords as equivalent", () => {
+  const aiPhoto: PhotoCandidate = {
+    ...photo,
+    metadata: {
+      editorialPhoto: {
+        enabled: true,
+        tags: ["artificial", "intelligence", "robots"],
+        confirmedAt: now.toISOString(),
+      },
+    },
+  };
+  expect(
+    choosePhoto([aiPhoto], "Write clearer Claude AI prompts", now)?.id,
+  ).toBe(aiPhoto.id);
+});
 
 test("Unsplash requires explicit manually curated enrollment and cannot recycle a consumed asset", () => {
   const curated = {
