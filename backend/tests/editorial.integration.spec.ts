@@ -736,6 +736,52 @@ test("empty image-led library does not block automatic publication", async () =>
   expect((await db.editorialRun.findFirstOrThrow()).state).toBe("SCHEDULED");
 });
 
+test("old photo preflight holds are rebooked into available future slots", async () => {
+  const settings = await service.save({
+    enabled: true,
+    autoPublish: true,
+    autoPlan: true,
+    times: ["09:15", "17:15"],
+    revision: 0,
+    confirmation: EDITORIAL_PUBLISH,
+  });
+  for (let index = 0; index < 5; index++) {
+    const day = DateTime.now()
+      .setZone("Asia/Colombo")
+      .startOf("day")
+      .minus({ days: 10 - index });
+    const at = day.set({ hour: 17, minute: 15 }).toJSDate();
+    await db.editorialRun.create({
+      data: {
+        slotKey: `${day.toISODate()}:17:15`,
+        slotAt: at,
+        state: "NEEDS_REVIEW",
+        stage: "QUEUED",
+        policyRevision: settings.revision,
+        blogId: settings.blogId,
+        message:
+          "Preparation stopped: No unused library photograph matches the supported source-backed topics.",
+      },
+    });
+  }
+  await (service as any).recoverPhotoPreflight();
+  const runs = await db.editorialRun.findMany({ orderBy: { slotAt: "asc" } });
+  expect(runs).toHaveLength(5);
+  expect(runs.every((run) => run.state === "QUEUED")).toBe(true);
+  expect(
+    runs.every((run) => run.slotAt.getTime() > Date.now() + 10 * 60000),
+  ).toBe(true);
+  expect(new Set(runs.map((run) => run.slotKey)).size).toBe(5);
+  const perDay = new Map<string, number>();
+  for (const run of runs) {
+    const date = DateTime.fromJSDate(run.slotAt)
+      .setZone("Asia/Colombo")
+      .toISODate()!;
+    perDay.set(date, (perDay.get(date) || 0) + 1);
+  }
+  expect([...perDay.values()].every((count) => count <= 2)).toBe(true);
+});
+
 test("unavailable source packs wait and recover automatically before any text call", async () => {
   await pool();
   await service.save({

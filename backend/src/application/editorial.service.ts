@@ -924,30 +924,41 @@ export class EditorialService {
     const c = await this.context();
     if (!c.settings.enabled || !c.settings.autoPublish || !c.settings.autoPlan)
       return;
-    const runs = await this.db.editorialRun.findMany({
-      where: {
-        state: "NEEDS_REVIEW",
-        stage: "QUEUED",
-        articleId: null,
-        policyRevision: c.settings.revision,
-        blogId: c.settings.blogId,
-        slotAt: { gt: new Date(Date.now() + 10 * 60000) },
-        message: { contains: "No unused library photograph matches" },
-      },
-      take: 10,
-      orderBy: { slotAt: "asc" },
-    });
-    for (const run of runs) {
-      await this.db.editorialRun.updateMany({
-        where: { id: run.id, state: "NEEDS_REVIEW", stage: "QUEUED" },
-        data: {
-          state: "QUEUED",
-          finishedAt: null,
-          message:
-            "Resumed safely: this run stopped before creating an article because no unused library photo matched. Photos are optional; source-backed preparation will continue under the active owner policy.",
+    await this.db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(8172260)`;
+      const runs = await tx.editorialRun.findMany({
+        where: {
+          state: "NEEDS_REVIEW",
+          stage: "QUEUED",
+          articleId: null,
+          policyRevision: c.settings.revision,
+          blogId: c.settings.blogId,
+          message: { contains: "No unused library photograph matches" },
         },
+        take: 10,
+        orderBy: { slotAt: "asc" },
       });
-    }
+      for (const run of runs) {
+        const slot = await this.availableSlot(
+          run,
+          c.settings.times,
+          c.automation?.dailyLimit || 1,
+          tx,
+        );
+        if (!slot) continue;
+        await tx.editorialRun.updateMany({
+          where: { id: run.id, state: "NEEDS_REVIEW", stage: "QUEUED" },
+          data: {
+            state: "QUEUED",
+            slotKey: slot.key,
+            slotAt: slot.at,
+            finishedAt: null,
+            message:
+              "Resumed safely: this run stopped before creating an article because no unused library photo matched. Photos are optional; source-backed preparation was rebooked under the active owner policy.",
+          },
+        });
+      }
+    });
   }
   private async availableSlot(
     run: { id: string; slotAt: Date },
